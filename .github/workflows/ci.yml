@@ -1,0 +1,41 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: 0.0.29
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install pinned Blood compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          cd "$tmp"
+          asset="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+          curl -fLO "$base/$asset"
+          curl -fLO "$base/SHA256SUMS.txt"
+          grep " $asset$" SHA256SUMS.txt | sha256sum -c -
+          dest="$HOME/.blood/toolchains/v$BLOOD_VERSION"
+          mkdir -p "$dest"
+          tar -xzf "$asset" -C "$dest"
+          chmod -R go-w "$dest"
+          ln -sfn "toolchains/v$BLOOD_VERSION" "$HOME/.blood/default"
+          echo "$dest" >> "$GITHUB_PATH"
+      - name: Check, test and build
+        run: |
+          blood --version | grep -F "$BLOOD_VERSION"
+          if [ -f package.lock ]; then blood pkg fetch; fi
+          blood check
+          blood test
+          blood lint
+          sh scripts/build.sh

@@ -1,0 +1,73 @@
+namespace skillmatch
+
+pub const META_NAME: str = "skillmatch.json"
+pub const TOOL_ID: str = "skillmatch"
+pub const SCHEMA: u64 = 1
+
+@derive(std.Json)
+pub struct FileHash {
+    pub path: str,
+    pub sha256: str,
+}
+
+@derive(std.Json)
+pub struct Metadata {
+    pub schema: u64,
+    pub tool: str,
+    pub compiler_version: str,
+    pub compiler_path: str,
+    pub source: str,
+    pub mode: str,
+    pub files: Vec<FileHash>,
+}
+
+pub fn hash_bytes(bytes: Vec<u8>) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+pub fn hash_file(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    hash_bytes(read_bytes(path)?)
+}
+
+pub fn meta_path(dest: str) -> str {
+    join2(dest, META_NAME)
+}
+
+pub fn load_metadata(dest: str) -> Option<Metadata> needs { std.sys.Fs } fails { Fail } {
+    let path = meta_path(dest)
+    if is_symlink(dest)? {
+        // Link installs store metadata beside the skill directory name.
+        let sidecar = "$dest.skillmatch.json"
+        if !exists(sidecar)? {
+            return .None
+        }
+        return .Some(decode_metadata(read_text(sidecar)?)?)
+    }
+    if !exists(path)? {
+        return .None
+    }
+    .Some(decode_metadata(read_text(path)?)?)
+}
+
+priv fn decode_metadata(text: str) -> Metadata fails { Fail } {
+    let meta = std.json.decode<Metadata>(text) catch {
+        std.json.Bad { .. } => fail Fail { code: 2, message: "skillmatch metadata is not valid JSON" },
+    }
+    if meta.schema != SCHEMA || meta.tool != TOOL_ID {
+        fail Fail { code: 2, message: "skillmatch metadata has an unsupported schema" }
+    }
+    meta
+}
+
+pub fn save_metadata(dest: str, meta: Metadata) needs { std.sys.Fs } fails { Fail } {
+    let text = std.json.encode_pretty(meta)
+    if meta.mode == "link" {
+        write_atomic_text("$dest.skillmatch.json", text)?
+        return
+    }
+    write_atomic_text(meta_path(dest), text)?
+}
+
+pub fn sidecar_path(dest: str) -> str {
+    "$dest.skillmatch.json"
+}

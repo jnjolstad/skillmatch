@@ -1,0 +1,186 @@
+namespace skillmatch
+
+pub fn usage() -> str {
+    """
+skillmatch — keep a project's Blood agent skill matched to its compiler pin
+
+Usage:
+  skillmatch check  [options]
+  skillmatch sync   [options]          preview by default
+  skillmatch sync   --apply [options]
+  skillmatch remove [options]          preview by default
+  skillmatch remove --apply [options]
+
+Options:
+  --project DIR         project directory (default: current directory)
+  --compiler PATH       compiler executable override
+  --toolchain X.Y.Z     compiler version override
+  --dest DIR            destination skill directory (repeatable)
+  --agents              install to .agents/skills/blood
+  --claude              install to .claude/skills/blood
+  --link                symlink the skill instead of copying
+  --force               overwrite locally modified managed files
+  --apply               write changes (sync and remove preview otherwise)
+  --json                machine-readable report
+  -h, --help            show this help
+
+"""
+}
+
+pub fn parse_args(args: Vec<str>) -> Options fails { Fail } {
+    let parsed = parse_full(args)?
+    parsed.opts
+}
+
+// dest filling happens in execute because default dests need the project root.
+priv fn with_dests(move opts: Options, agents: bool, claude: bool, custom: Vec<str>, project: str) -> Options {
+    Options {
+        command: opts.command.clone(),
+        project: opts.project.clone(),
+        compiler: opts.compiler,
+        toolchain: opts.toolchain,
+        dests: default_dests(project, DestChoice { agents: agents, claude: claude }, custom),
+        apply: opts.apply,
+        force: opts.force,
+        link: opts.link,
+        json: opts.json,
+    }
+}
+
+pub fn execute(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // Re-parse with dest flags preserved: parse_args currently drops agents/claude.
+    try {
+        let parsed = parse_full(args)?
+        let code_and_text = dispatch(move parsed)?
+        std.sys.Stdio.write_out(code_and_text.1)?
+        code_and_text.0
+    } catch {
+        Fail { code, message } => {
+            if code == 0 {
+                if (try std.sys.Stdio.write_out(message)).is_err() {
+                    return 1
+                }
+                0
+            } else {
+                std.sys.Stdio.eprintln("skillmatch: $message")
+                code
+            }
+        },
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+struct Parsed {
+    opts: Options,
+    agents: bool,
+    claude: bool,
+    custom: Vec<str>,
+}
+
+priv fn parse_full(args: Vec<str>) -> Parsed fails { Fail } {
+    // Duplicate the flag scan so dest aliases survive.
+    if args.is_empty() {
+        fail fail_usage("missing command; try skillmatch --help")
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        fail Fail { code: 0, message: usage() }
+    }
+    let command = args[0].clone()
+    if command != "check" && command != "sync" && command != "remove" {
+        fail fail_usage("unknown command '$command'")
+    }
+    let project = ""
+    let compiler: Option<str> = .None
+    let toolchain: Option<str> = .None
+    let custom: Vec<str> = []
+    let agents = false
+    let claude = false
+    let apply = false
+    let force = false
+    let link = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            fail Fail { code: 0, message: usage() }
+        } else if arg == "--apply" {
+            apply = true
+        } else if arg == "--force" {
+            force = true
+        } else if arg == "--link" {
+            link = true
+        } else if arg == "--json" {
+            json = true
+        } else if arg == "--agents" {
+            agents = true
+        } else if arg == "--claude" {
+            claude = true
+        } else if arg == "--project" {
+            i += 1
+            if i >= args.len() {
+                fail fail_usage("--project needs a directory")
+            }
+            project = args[i].clone()
+        } else if arg == "--compiler" {
+            i += 1
+            if i >= args.len() {
+                fail fail_usage("--compiler needs a path")
+            }
+            compiler = .Some(args[i].clone())
+        } else if arg == "--toolchain" {
+            i += 1
+            if i >= args.len() {
+                fail fail_usage("--toolchain needs a version")
+            }
+            toolchain = .Some(args[i].clone())
+        } else if arg == "--dest" {
+            i += 1
+            if i >= args.len() {
+                fail fail_usage("--dest needs a directory")
+            }
+            custom.push(args[i].clone())
+        } else if arg.starts_with("-") {
+            fail fail_usage("unknown option '$arg'")
+        } else {
+            fail fail_usage("unexpected argument '$arg'")
+        }
+        i += 1
+    }
+    if command == "check" && apply {
+        fail fail_usage("check does not take --apply")
+    }
+    Parsed {
+        opts: Options {
+            command: command,
+            project: project,
+            compiler: compiler,
+            toolchain: toolchain,
+            dests: [],
+            apply: apply,
+            force: force,
+            link: link,
+            json: json,
+        },
+        agents: agents,
+        claude: claude,
+        custom: custom,
+    }
+}
+
+priv fn dispatch(move parsed: Parsed) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let start = if parsed.opts.project.is_empty() { cwd()? } else { abs_against(cwd()?, parsed.opts.project) }
+    let project = find_project_root(start)?
+    let opts = with_dests(move parsed.opts, parsed.agents, parsed.claude, parsed.custom, project)
+    if opts.command == "check" {
+        run_check(opts)?
+    } else if opts.command == "sync" {
+        run_sync(opts)?
+    } else {
+        run_remove(opts)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    execute(std.os.args())
+}

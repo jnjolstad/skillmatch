@@ -1,0 +1,411 @@
+namespace skillmatch
+
+pub struct Options {
+    pub command: str,
+    pub project: str,
+    pub compiler: Option<str>,
+    pub toolchain: Option<str>,
+    pub dests: Vec<str>,
+    pub apply: bool,
+    pub force: bool,
+    pub link: bool,
+    pub json: bool,
+}
+
+pub struct DestReport {
+    pub dest: str,
+    pub status: str,
+    pub detail: str,
+}
+
+@derive(Copy)
+pub struct DestChoice {
+    pub agents: bool,
+    pub claude: bool,
+}
+
+pub fn default_dests(project: str, choice: DestChoice, custom: Vec<str>) -> Vec<str> {
+    let agents = choice.agents
+    let claude = choice.claude
+    let out: Vec<str> = []
+    if agents {
+        out.push(join2(join2(project, ".agents"), "skills/blood"))
+    }
+    if claude {
+        out.push(join2(join2(project, ".claude"), "skills/blood"))
+    }
+    for item in custom {
+        out.push(item.clone())
+    }
+    if out.is_empty() {
+        out.push(join2(join2(project, ".agents"), "skills/blood"))
+    }
+    out
+}
+
+pub fn prepare(opts: Options) -> (str, Compiler, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let start = if opts.project.is_empty() { cwd()? } else { abs_against(cwd()?, opts.project) }
+    if !exists(start)? {
+        fail Fail { code: 2, message: "project directory not found: $start" }
+    }
+    let project = find_project_root(start)?
+    let pin = find_pin(project)?
+    let compiler = select_compiler(opts.compiler, opts.toolchain, pin)?
+    (project, compiler, opts.dests.clone())
+}
+
+pub fn run_check(opts: Options) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let (project, compiler, dests) = prepare(opts)?
+    let reports: Vec<DestReport> = []
+    let stale = false
+    for dest in dests {
+        let dest = resolve_dest(project, dest)?
+        assert_dest_safe(project, dest, compiler.skill_dir)?
+        let report = check_one(compiler, dest)?
+        if report.status != "current" {
+            stale = true
+        }
+        reports.push(report)
+    }
+    let text = format_reports(opts.json, "check", compiler, reports)
+    if stale {
+        (1, text)
+    } else {
+        (0, text)
+    }
+}
+
+priv fn check_one(compiler: Compiler, dest: str) -> DestReport needs { std.sys.Fs } fails { Fail } {
+    if !exists(dest)? && !exists(sidecar_path(dest))? {
+        return DestReport { dest: dest.clone(), status: "missing", detail: "skill is not installed" }
+    }
+    let .Some(meta) = load_metadata(dest)? else {
+        return DestReport { dest: dest.clone(), status: "unmanaged", detail: "destination exists without skillmatch metadata" }
+    }
+    if meta.compiler_version != compiler.version {
+        return DestReport {
+            dest: dest.clone(),
+            status: "stale",
+            detail: "installed skill is for ${meta.compiler_version}, compiler is ${compiler.version}",
+        }
+    }
+    if meta.mode == "link" {
+        if !is_symlink(dest)? {
+            return DestReport { dest: dest.clone(), status: "stale", detail: "expected a symlink install" }
+        }
+        let resolved = resolve_path(dest)?
+        let want = resolve_path(compiler.skill_dir)?
+        if resolved != want {
+            return DestReport { dest: dest.clone(), status: "stale", detail: "symlink does not point at the selected skill" }
+        }
+        return DestReport { dest: dest.clone(), status: "current", detail: "link matches ${compiler.version}" }
+    }
+    let source_files = collect_files(compiler.skill_dir)?
+    let source_hashes = hashes_for(source_files)?
+    if !source_matches_meta(source_hashes, meta.files) {
+        return DestReport { dest: dest.clone(), status: "stale", detail: "installed copy does not match the compiler skill" }
+    }
+    if license_source(compiler)? is .Some(lic) {
+        let want = hash_file(lic)?
+        let found = false
+        for file in meta.files {
+            if file.path == "LICENSE" {
+                found = true
+                if file.sha256 != want {
+                    return DestReport { dest: dest.clone(), status: "stale", detail: "installed LICENSE does not match the compiler notice" }
+                }
+            }
+        }
+        if !found {
+            let already = false
+            for file in source_hashes {
+                if file.path == "LICENSE" {
+                    already = true
+                }
+            }
+            if !already {
+                return DestReport { dest: dest.clone(), status: "stale", detail: "installed copy is missing the compiler LICENSE" }
+            }
+        }
+    }
+    for file in meta.files {
+        let path = join2(dest, file.path)
+        if !exists(path)? {
+            return DestReport { dest: dest.clone(), status: "stale", detail: "missing managed file ${file.path}" }
+        }
+        if is_symlink(path)? {
+            refuse_escaping_symlink(dest, path)?
+        }
+        let got = hash_file(path)?
+        if got != file.sha256 {
+            return DestReport { dest: dest.clone(), status: "modified", detail: "managed file ${file.path} was edited" }
+        }
+    }
+    DestReport { dest: dest.clone(), status: "current", detail: "copy matches ${compiler.version}" }
+}
+
+priv fn source_matches_meta(source: Vec<FileHash>, meta: Vec<FileHash>) -> bool {
+    for item in source {
+        let found = false
+        for other in meta {
+            if other.path == item.path && other.sha256 == item.sha256 {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+pub fn run_sync(opts: Options) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let (project, compiler, dests) = prepare(opts)?
+    let reports: Vec<DestReport> = []
+    for dest in dests {
+        let dest = resolve_dest(project, dest)?
+        assert_dest_safe(project, dest, compiler.skill_dir)?
+        reports.push(sync_one(compiler, dest, opts.apply, opts.force, opts.link)?)
+    }
+    (0, format_reports(opts.json, "sync", compiler, reports))
+}
+
+priv fn sync_one(compiler: Compiler, dest: str, apply: bool, force: bool, link: bool) -> DestReport needs { std.sys.Fs } fails { Fail } {
+    refuse_modified(dest, force)?
+    if link {
+        return sync_link(compiler, dest, apply)?
+    }
+    sync_copy(compiler, dest, apply)?
+}
+
+priv fn refuse_modified(dest: str, force: bool) needs { std.sys.Fs } fails { Fail } {
+    if force {
+        return
+    }
+    if load_metadata(dest)? is .Some(meta) {
+        if meta.mode == "copy" {
+            for file in meta.files {
+                let path = join2(dest, file.path)
+                if exists(path)? {
+                    let got = hash_file(path)?
+                    if got != file.sha256 {
+                        fail fail_stale("refusing to overwrite locally modified ${file.path}; pass --force")
+                    }
+                }
+            }
+        }
+        return
+    }
+    if exists(dest)? {
+        if is_symlink(dest)? {
+            fail fail_stale("destination $dest is an unmanaged symlink; pass --force to replace it")
+        }
+        if is_dir(dest)? {
+            let entries = list_dir(dest)?
+            if !entries.is_empty() {
+                fail fail_stale("destination $dest has unmanaged files; pass --force to install beside or over them")
+            }
+        } else {
+            fail fail_stale("destination $dest exists and is not a skillmatch install; pass --force")
+        }
+    }
+}
+
+priv fn sync_copy(compiler: Compiler, dest: str, apply: bool) -> DestReport needs { std.sys.Fs } fails { Fail } {
+    let files = collect_files(compiler.skill_dir)?
+    let hashes = hashes_for(files)?
+    if !apply {
+        return DestReport {
+            dest: dest.clone(),
+            status: "preview",
+            detail: "would copy ${files.len()} files from ${compiler.skill_dir}",
+        }
+    }
+    if exists(dest)? && is_symlink(dest)? {
+        remove_path(dest)?
+    }
+    make_dir_all(dest)?
+    for file in files {
+        let target = join2(dest, file.rel)
+        if exists(target)? && is_symlink(target)? {
+            fail Fail { code: 2, message: "refusing to write through symlink $target" }
+        }
+        copy_file_atomic(file.abs, target)?
+    }
+    if license_source(compiler)? is .Some(lic) {
+        let target = join2(dest, "LICENSE")
+        let already = false
+        for file in files {
+            if file.rel == "LICENSE" {
+                already = true
+            }
+        }
+        if !already {
+            copy_file_atomic(lic, target)?
+            hashes.push(FileHash { path: "LICENSE", sha256: hash_file(target)? })
+        }
+    }
+    // Drop managed files that disappeared from the source, leaving unrelated files.
+    if load_metadata(dest)? is .Some(old) {
+        for prev in old.files {
+            let still = false
+            for now in hashes {
+                if now.path == prev.path {
+                    still = true
+                }
+            }
+            if !still {
+                let path = join2(dest, prev.path)
+                if exists(path)? && !is_symlink(path)? {
+                    remove_path(path)?
+                }
+            }
+        }
+    }
+    let meta = Metadata {
+        schema: SCHEMA,
+        tool: TOOL_ID,
+        compiler_version: compiler.version.clone(),
+        compiler_path: compiler.path.clone(),
+        source: compiler.skill_dir.clone(),
+        mode: "copy",
+        files: hashes,
+    }
+    save_metadata(dest, meta)?
+    DestReport { dest: dest.clone(), status: "synced", detail: "copied skill ${compiler.version}" }
+}
+
+priv fn sync_link(compiler: Compiler, dest: str, apply: bool) -> DestReport needs { std.sys.Fs } fails { Fail } {
+    if !apply {
+        return DestReport {
+            dest: dest.clone(),
+            status: "preview",
+            detail: "would link $dest -> ${compiler.skill_dir}",
+        }
+    }
+    ensure_parent(dest)?
+    if exists(dest)? {
+        if is_dir(dest)? && !is_symlink(dest)? {
+            // Only replace a previous skillmatch copy.
+            if load_metadata(dest)? is .None {
+                fail fail_stale("refusing to replace unmanaged directory $dest")
+            }
+            remove_tree(dest)?
+        } else {
+            remove_path(dest)?
+        }
+    }
+    std.sys.Fs.symlink(compiler.skill_dir, dest) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot create symlink $dest" },
+    }
+    let files = collect_files(compiler.skill_dir)?
+    let meta = Metadata {
+        schema: SCHEMA,
+        tool: TOOL_ID,
+        compiler_version: compiler.version.clone(),
+        compiler_path: compiler.path.clone(),
+        source: compiler.skill_dir.clone(),
+        mode: "link",
+        files: hashes_for(files)?,
+    }
+    save_metadata(dest, meta)?
+    DestReport { dest: dest.clone(), status: "synced", detail: "linked skill ${compiler.version}" }
+}
+
+pub fn run_remove(opts: Options) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let (project, compiler, dests) = prepare(opts)?
+    let reports: Vec<DestReport> = []
+    for dest in dests {
+        let dest = resolve_dest(project, dest)?
+        assert_dest_safe(project, dest, compiler.skill_dir)?
+        reports.push(remove_one(dest, opts.apply)?)
+    }
+    (0, format_reports(opts.json, "remove", compiler, reports))
+}
+
+priv fn remove_one(dest: str, apply: bool) -> DestReport needs { std.sys.Fs } fails { Fail } {
+    let .Some(meta) = load_metadata(dest)? else {
+        return DestReport { dest: dest.clone(), status: "absent", detail: "no skillmatch install to remove" }
+    }
+    if !apply {
+        return DestReport { dest: dest.clone(), status: "preview", detail: "would remove managed files in $dest" }
+    }
+    if meta.mode == "link" {
+        if exists(dest)? {
+            remove_path(dest)?
+        }
+        let side = sidecar_path(dest)
+        if exists(side)? {
+            remove_path(side)?
+        }
+        return DestReport { dest: dest.clone(), status: "removed", detail: "removed linked skill" }
+    }
+    for file in meta.files {
+        let path = join2(dest, file.path)
+        if exists(path)? {
+            if is_symlink(path)? {
+                remove_path(path)?
+            } else {
+                remove_path(path)?
+            }
+        }
+    }
+    let meta_file = meta_path(dest)
+    if exists(meta_file)? {
+        remove_path(meta_file)?
+    }
+    prune_empty_dirs(dest)?
+    DestReport { dest: dest.clone(), status: "removed", detail: "removed managed skill files" }
+}
+
+priv fn prune_empty_dirs(dest: str) needs { std.sys.Fs } fails { Fail } {
+    if !exists(dest)? || !is_dir(dest)? || is_symlink(dest)? {
+        return
+    }
+    prune_empty_walk(dest)?
+    if exists(dest)? && is_dir(dest)? {
+        let entries = list_dir(dest)?
+        if entries.is_empty() {
+            remove_path(dest)?
+        }
+    }
+}
+
+priv fn prune_empty_walk(dir: str) needs { std.sys.Fs } fails { Fail } {
+    let entries = list_dir(dir)?
+    for entry in entries {
+        if entry.kind is .Dir {
+            let child = join2(dir, entry.name)
+            prune_empty_walk(child)?
+            if exists(child)? && is_dir(child)? {
+                let left = list_dir(child)?
+                if left.is_empty() {
+                    remove_path(child)?
+                }
+            }
+        }
+    }
+}
+
+pub fn format_reports(json: bool, command: str, compiler: Compiler, reports: Vec<DestReport>) -> str {
+    if json {
+        let items = ""
+        for i in 0..reports.len() {
+            let r = reports[i]
+            if i > 0 {
+                items.push(",")
+            }
+            items.push("{\"dest\":\"${escape_json(r.dest)}\",\"status\":\"${escape_json(r.status)}\",\"detail\":\"${escape_json(r.detail)}\"}")
+        }
+        return "{\"command\":\"$command\",\"compiler\":\"${escape_json(compiler.version)}\",\"skill\":\"${escape_json(compiler.skill_dir)}\",\"results\":[$items]}\n"
+    }
+    let out = "compiler ${compiler.version} (${compiler.layout} skill at ${compiler.skill_dir})\n"
+    for r in reports {
+        out.push("${r.status}: ${r.dest} — ${r.detail}\n")
+    }
+    out
+}
+
+priv fn escape_json(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}

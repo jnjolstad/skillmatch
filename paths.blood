@@ -1,0 +1,239 @@
+namespace skillmatch
+
+/// Application error with a process exit code.
+pub struct Fail {
+    pub code: u8,
+    pub message: str,
+}
+
+pub fn fail_usage(message: str) -> Fail {
+    Fail { code: 2, message: message.clone() }
+}
+
+pub fn fail_stale(message: str) -> Fail {
+    Fail { code: 1, message: message.clone() }
+}
+
+pub fn host_flavor() -> std.path.PathFlavor {
+    std.path.host_flavor()
+}
+
+pub fn join2(base: str, child: str) -> str {
+    std.path.join_in(host_flavor(), base, child)
+}
+
+pub fn normalize_path(p: str) -> str {
+    std.path.normalize_in(host_flavor(), p)
+}
+
+pub fn is_abs_path(p: str) -> bool {
+    std.path.is_abs_in(host_flavor(), p)
+}
+
+pub fn parent_path(p: str) -> Option<str> {
+    match try std.path.parent_in(host_flavor(), p) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn file_name_of(p: str) -> str {
+    match try std.path.file_name_in(host_flavor(), p) {
+        .Ok(v) => v,
+        .Err(_) => p.clone(),
+    }
+}
+
+/// True when `path` is `root` or a descendant of `root` after normalisation.
+pub fn is_within(root: str, path: str) -> bool {
+    let r = trim_sep(normalize_path(root))
+    let p = trim_sep(normalize_path(path))
+    if p == r {
+        return true
+    }
+    std.path.is_under_in(host_flavor(), p, r)
+}
+
+pub fn trim_sep(p: str) -> str {
+    if p.len() <= 1 {
+        return p.clone()
+    }
+    let flavor = host_flavor()
+    let last = p.byte(p.len() - 1)
+    if std.path.is_sep_in(flavor, last) {
+        return p[0..p.len() - 1].clone()
+    }
+    p.clone()
+}
+
+pub fn has_dotdot(p: str) -> bool {
+    let parts = split_components(p)
+    for part in parts {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+pub fn split_components(p: str) -> Vec<str> {
+    let unix = p.replace("\\", "/")
+    let parts = unix.split("/")
+    let out: Vec<str> = []
+    for part in parts {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+/// Reject empty, NUL, or `..` traversal in a caller-supplied path.
+pub fn reject_unsafe_rel(label: str, p: str) -> () fails { Fail } {
+    if p.is_empty() {
+        fail fail_usage("$label is empty")
+    }
+    if p.contains("\0") {
+        fail fail_usage("$label contains a NUL byte")
+    }
+    if has_dotdot(p) {
+        fail fail_usage("$label must not contain '..'")
+    }
+}
+
+pub fn abs_against(base: str, p: str) -> str {
+    if is_abs_path(p) {
+        normalize_path(p)
+    } else {
+        normalize_path(join2(base, p))
+    }
+}
+
+pub fn cwd() -> str needs { std.sys.Env } fails { Fail } {
+    if env_var("PWD") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    if env_var("CD") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    fail fail_usage("cannot determine the current directory; pass --project")
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot stat $path" },
+    }
+}
+
+pub fn lstat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot stat $path" },
+    }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    if !exists(path)? {
+        return false
+    }
+    let st = lstat(path)?
+    st.kind is .Dir
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    if !exists(path)? {
+        return false
+    }
+    let st = lstat(path)?
+    st.kind is .File
+}
+
+pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    if !exists(path)? {
+        return false
+    }
+    let st = lstat(path)?
+    st.kind is .Symlink
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot read $path" },
+        std.Malformed { .. } => fail Fail { code: 2, message: "$path is not valid UTF-8" },
+    }
+}
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot read $path" },
+    }
+}
+
+pub fn write_atomic_text(path: str, text: str) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of()) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot write $path" },
+    }
+}
+
+pub fn write_atomic_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot write $path" },
+    }
+}
+
+pub fn make_dir_all(path: str) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot create directory $path" },
+    }
+}
+
+pub fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot list $path" },
+    }
+}
+
+pub fn remove_path(path: str) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot remove $path" },
+    }
+}
+
+pub fn remove_tree(path: str) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot remove $path" },
+    }
+}
+
+pub fn read_link(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.read_link(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot read symlink $path" },
+    }
+}
+
+pub fn resolve_path(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    std.path.resolve(path) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot resolve $path" },
+    }
+}
+
+pub fn env_var(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+/// Walk `start` and parents, returning the first directory that contains `name`.
+pub fn find_up(start: str, name: str) -> Option<str> needs { std.sys.Fs } fails { Fail } {
+    let dir = normalize_path(start)
+    loop {
+        let candidate = join2(dir, name)
+        if exists(candidate)? {
+            return .Some(dir.clone())
+        }
+        let .Some(parent) = parent_path(dir) else {
+            return .None
+        }
+        if parent == dir {
+            return .None
+        }
+        dir = parent
+    }
+}

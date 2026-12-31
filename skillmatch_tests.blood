@@ -1,0 +1,319 @@
+namespace skillmatch
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_path(path) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn chmod_x(path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn make_compiler(root: str, version: str, layout: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let bin = join2(root, "blood")
+    write_file(bin, "#!/bin/sh\necho \"blood $version (#fixture)\"\n")?
+    chmod_x(bin)?
+    write_file(join2(root, "LICENSE"), "MIT License\n\nCopyright (c) 2026 Fixture\n")?
+    let skill = if layout == "windows" {
+        join2(join2(join2(root, "share"), "blood"), "skill")
+    } else {
+        join2(join2(root, "share"), "skill")
+    }
+    write_file(join2(skill, "SKILL.md"), "---\nname: blood\n---\n# Blood $version\n")?
+    write_file(join2(skill, ".version"), "$version\n")?
+    write_file(join2(join2(skill, "references"), "language.md"), "syntax $version\n")?
+    bin
+}
+
+priv fn make_project(root: str, pin: Option<str>, workspace: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    if workspace {
+        let pin_line = if pin is .Some(v) { "    toolchain: \"$v\"\n" } else { "" }
+        write_file(join2(root, "workspace.blood"), "Workspace {\n    members: [\"app\"]\n$pin_line}\n")?
+        write_file(join2(join2(root, "app"), "package.blood"), "Package {\n    name: \"app\"\n}\n")?
+    } else {
+        let pin_line = if pin is .Some(v) { "    toolchain: \"$v\"\n" } else { "" }
+        write_file(join2(root, "package.blood"), "Package {\n    name: \"demo\"\n$pin_line}\n")?
+    }
+}
+
+priv fn run(args: Vec<str>) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = execute(args)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        out.push(std.sys.Stdio.Capture.stderr_text()?)
+        (code, out)
+    }
+}
+
+test "parses toolchain pins and rejects junk" {
+    assert parse_toolchain_pin("Package {\n    toolchain: \"0.0.29\"\n}\n") == .Some("0.0.29")
+    assert parse_toolchain_pin("Workspace {\n    members: [\"a\"]\n    toolchain: \"0.0.28\" // pin\n}\n") == .Some("0.0.28")
+    assert parse_toolchain_pin("Package {\n    name: \"demo\"\n}\n") is .None
+    assert parse_toolchain_pin("toolchain: \"v0.0.29\"\n") is .None
+    assert is_version("0.0.29")
+    assert !is_version("0.0")
+}
+
+test "rejects path traversal components" {
+    assert has_dotdot("../escape")
+    assert has_dotdot("foo/../../etc")
+    assert !has_dotdot(".agents/skills/blood")
+}
+
+test "sync preview does not write, apply copies, check passes, repeat is stable" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let compiler = make_compiler(join2(root, "tc"), "0.0.29", "posix")?
+        let project = join2(root, "proj")
+        make_project(project, .Some("0.0.29"), false)?
+
+        let (preview_code, preview_out) = run(["sync", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert preview_code == 0
+        assert preview_out.contains("preview")
+        assert !std.sys.Fs.exists(join2(join2(join2(project, ".agents"), "skills"), "blood"))?
+
+        let (missing_code, missing_out) = run(["check", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert missing_code == 1
+        assert missing_out.contains("missing")
+
+        let (sync_code, sync_out) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert sync_code == 0
+        assert sync_out.contains("synced")
+        let skill = std.sys.Fs.read_text(join2(join2(join2(join2(project, ".agents"), "skills"), "blood"), "SKILL.md"))?
+        assert skill.contains("Blood 0.0.29")
+        let license = std.sys.Fs.read_text(join2(join2(join2(join2(project, ".agents"), "skills"), "blood"), "LICENSE"))?
+        assert license.contains("Copyright (c) 2026 Fixture")
+
+        let (check_code, check_out) = run(["check", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert check_code == 0
+        assert check_out.contains("current")
+
+        let (again_code, _) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert again_code == 0
+        let (check2, _) = run(["check", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert check2 == 0
+    }
+}
+
+test "pinned workspace uses the pin and reports a missing compiler" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let project = join2(root, "ws")
+        make_project(project, .Some("0.0.1"), true)?
+        let member = join2(project, "app")
+        let (code, out) = run(["check", "--project", member.clone()])?
+        assert code == 2
+        assert out.contains("0.0.1")
+        assert out.contains("not installed")
+    }
+}
+
+test "unpinned project uses the compiler override" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let compiler = make_compiler(join2(root, "tc"), "0.0.27", "posix")?
+        let project = join2(root, "proj")
+        make_project(project, .None, false)?
+        let (code, out) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert code == 0
+        assert out.contains("0.0.27")
+        let (check_code, check_out) = run(["check", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert check_code == 0
+        assert check_out.contains("current")
+    }
+}
+
+test "windows skill layout is discovered from share/blood/skill" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let compiler = make_compiler(join2(root, "win"), "0.0.29", "windows")?
+        let project = join2(root, "proj")
+        make_project(project, .None, false)?
+        let (code, out) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert code == 0
+        assert out.contains("windows")
+        let skill = std.sys.Fs.read_text(join2(join2(join2(join2(project, ".agents"), "skills"), "blood"), "SKILL.md"))?
+        assert skill.contains("Blood 0.0.29")
+    }
+}
+
+test "stale copy fails check after the compiler skill changes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let tc = join2(root, "tc")
+        let compiler = make_compiler(tc, "0.0.29", "posix")?
+        let project = join2(root, "proj")
+        make_project(project, .None, false)?
+        let (sync_code, _) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert sync_code == 0
+        write_file(join2(join2(join2(tc, "share"), "skill"), "SKILL.md"), "---\nname: blood\n---\n# Blood 0.0.29 changed\n")?
+        let (code, out) = run(["check", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert code == 1
+        assert out.contains("stale")
+        let (sync2, _) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert sync2 == 0
+        let (check2, _) = run(["check", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert check2 == 0
+    }
+}
+
+test "modified managed files are refused unless --force is given" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let compiler = make_compiler(join2(root, "tc"), "0.0.29", "posix")?
+        let project = join2(root, "proj")
+        make_project(project, .None, false)?
+        let (_, _) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        let skill_path = join2(join2(join2(join2(project, ".agents"), "skills"), "blood"), "SKILL.md")
+        std.sys.write_text(skill_path, "locally edited\n")?
+        let (check_code, check_out) = run(["check", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert check_code == 1
+        assert check_out.contains("modified")
+        let (sync_code, sync_out) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert sync_code == 1
+        assert sync_out.contains("--force")
+        assert std.sys.Fs.read_text(skill_path)? == "locally edited\n"
+        let (force_code, _) = run(["sync", "--apply", "--force", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert force_code == 0
+        assert (std.sys.Fs.read_text(skill_path)?).contains("Blood 0.0.29")
+    }
+}
+
+test "remove deletes only managed files and keeps unrelated content" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let compiler = make_compiler(join2(root, "tc"), "0.0.29", "posix")?
+        let project = join2(root, "proj")
+        make_project(project, .None, false)?
+        let (_, _) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        let dest = join2(join2(join2(project, ".agents"), "skills"), "blood")
+        std.sys.write_text(join2(dest, "NOTES.txt"), "keep me\n")?
+        let (preview, preview_out) = run(["remove", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert preview == 0
+        assert preview_out.contains("preview")
+        assert std.sys.Fs.exists(join2(dest, "SKILL.md"))?
+        let (code, _) = run(["remove", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert code == 0
+        assert !std.sys.Fs.exists(join2(dest, "SKILL.md"))?
+        assert std.sys.Fs.read_text(join2(dest, "NOTES.txt"))? == "keep me\n"
+    }
+}
+
+test "destination traversal and escaping symlinks are rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let compiler = make_compiler(join2(root, "tc"), "0.0.29", "posix")?
+        let project = join2(root, "proj")
+        make_project(project, .None, false)?
+        let (trav, trav_out) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone(), "--dest", "../escape"])?
+        assert trav == 2
+        assert trav_out.contains("..")
+
+        let outside = join2(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let link = join2(project, "evil")
+        std.sys.Fs.symlink(outside, link)?
+        let (evil, evil_out) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone(), "--dest", "evil"])?
+        assert evil == 2
+        assert evil_out.contains("symlink")
+        assert !std.sys.Fs.exists(join2(outside, "SKILL.md"))?
+    }
+}
+
+test "source symlink that escapes the skill root is rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let tc = join2(root, "tc")
+        let compiler = make_compiler(tc, "0.0.29", "posix")?
+        let secret = join2(root, "secret.txt")
+        std.sys.write_text(secret, "nope\n")?
+        let skill = join2(join2(tc, "share"), "skill")
+        std.sys.Fs.symlink(secret, join2(skill, "leak.md"))?
+        let project = join2(root, "proj")
+        make_project(project, .None, false)?
+        let (code, out) = run(["sync", "--apply", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert code == 2
+        assert out.contains("escapes")
+    }
+}
+
+test "claude destination and compiler mismatch are reported" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let compiler = make_compiler(join2(root, "tc"), "0.0.29", "posix")?
+        let project = join2(root, "proj")
+        make_project(project, .Some("0.0.28"), false)?
+        let (mismatch, mismatch_out) = run(["check", "--project", project.clone(), "--compiler", compiler.clone()])?
+        assert mismatch == 2
+        assert mismatch_out.contains("0.0.28")
+
+        let project2 = join2(root, "proj2")
+        make_project(project2, .None, false)?
+        let (code, _) = run(["sync", "--apply", "--claude", "--project", project2.clone(), "--compiler", compiler.clone()])?
+        assert code == 0
+        assert std.sys.Fs.exists(join2(join2(join2(join2(project2, ".claude"), "skills"), "blood"), "SKILL.md"))?
+        let (check_code, _) = run(["check", "--claude", "--project", project2.clone(), "--compiler", compiler.clone()])?
+        assert check_code == 0
+    }
+}
+
+test "invalid command and missing option values fail" {
+    provide { std.sys.Host } {
+        let (code, out) = run(["nope"])?
+        assert code == 2
+        assert out.contains("unknown command")
+        let (code2, out2) = run(["sync", "--project"])?
+        assert code2 == 2
+        assert out2.contains("--project")
+        let (help, help_out) = run(["--help"])?
+        assert help == 0
+        assert help_out.contains("skillmatch")
+    }
+}
+
+test "link install checks and removes the managed symlink" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skillmatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let compiler = make_compiler(join2(root, "tc"), "0.0.29", "posix")?
+        let project = join2(root, "proj")
+        make_project(project, .None, false)?
+        let (code, _) = run(["sync", "--apply", "--link", "--project", project.clone(), "--compiler", compiler.clone(), "--dest", "linked"])?
+        assert code == 0
+        let dest = join2(project, "linked")
+        assert (std.sys.Fs.lstat(dest)?).kind is .Symlink
+        let (check_code, check_out) = run(["check", "--project", project.clone(), "--compiler", compiler.clone(), "--dest", "linked"])?
+        assert check_code == 0
+        assert check_out.contains("current")
+        let (rm, _) = run(["remove", "--apply", "--project", project.clone(), "--compiler", compiler.clone(), "--dest", "linked"])?
+        assert rm == 0
+        assert !std.sys.Fs.exists(dest)?
+    }
+}
