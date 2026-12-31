@@ -1,0 +1,147 @@
+namespace skillmatch
+
+pub struct SourceFile {
+    pub rel: str,
+    pub abs: str,
+}
+
+/// Collect regular files under `root`. Refuse escaping or nested unsafe symlinks.
+pub fn collect_files(root: str) -> Vec<SourceFile> needs { std.sys.Fs } fails { Fail } {
+    if !exists(root)? {
+        fail Fail { code: 2, message: "skill source is missing: $root" }
+    }
+    assert_safe_dir(root, root)?
+    let out: Vec<SourceFile> = []
+    walk_collect(root, root, "", mut out)?
+    out
+}
+
+priv fn walk_collect(root: str, dir: str, rel: str, mut out: Vec<SourceFile>) needs { std.sys.Fs } fails { Fail } {
+    let entries = list_dir(dir)?
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            fail Fail { code: 2, message: "refusing unsafe directory entry in $dir" }
+        }
+        if entry.name.contains("/") || entry.name.contains("\\") || entry.name.contains("\0") {
+            fail Fail { code: 2, message: "refusing unsafe file name ${entry.name}" }
+        }
+        let child_rel = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        let child_abs = join2(dir, entry.name)
+        if entry.kind is .Symlink {
+            refuse_escaping_symlink(root, child_abs)?
+            let resolved = resolve_path(child_abs)?
+            if is_dir_follow(resolved)? {
+                walk_collect(root, resolved, child_rel, mut out)?
+            } else if is_file_follow(resolved)? {
+                out.push(SourceFile { rel: child_rel, abs: resolved })
+            } else {
+                fail Fail { code: 2, message: "unsupported symlink target $child_abs" }
+            }
+        } else if entry.kind is .Dir {
+            walk_collect(root, child_abs, child_rel, mut out)?
+        } else if entry.kind is .File {
+            out.push(SourceFile { rel: child_rel, abs: child_abs.clone() })
+        }
+    }
+}
+
+priv fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    let resolved = resolve_path(path)?
+    is_dir(resolved)?
+}
+
+priv fn is_file_follow(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    let resolved = resolve_path(path)?
+    is_file(resolved)?
+}
+
+pub fn refuse_escaping_symlink(root: str, link: str) needs { std.sys.Fs } fails { Fail } {
+    let target = read_link(link)?
+    let resolved = resolve_path(link)?
+    if has_dotdot(target) && !is_within(root, resolved) {
+        fail Fail { code: 2, message: "symlink $link escapes $root" }
+    }
+    if !is_within(root, resolved) {
+        fail Fail { code: 2, message: "symlink $link escapes $root" }
+    }
+}
+
+pub fn assert_safe_dir(root: str, path: str) needs { std.sys.Fs } fails { Fail } {
+    if is_symlink(path)? {
+        refuse_escaping_symlink(root, path)?
+    }
+    let resolved = if exists(path)? { resolve_path(path)? } else { normalize_path(path) }
+    if !is_within(normalize_path(root), resolved) && resolved != normalize_path(root) {
+        fail Fail { code: 2, message: "path $path escapes $root" }
+    }
+}
+
+pub fn resolve_dest(project: str, dest: str) -> str fails { Fail } {
+    reject_unsafe_rel("destination", dest)?
+    let resolved = if is_abs_path(dest) { normalize_path(dest) } else { normalize_path(join2(project, dest)) }
+    if !is_abs_path(dest) && !is_within(project, resolved) {
+        fail fail_usage("destination $dest escapes the project")
+    }
+    resolved
+}
+
+pub fn assert_dest_safe(project: str, dest: str, skill_dir: str) needs { std.sys.Fs } fails { Fail } {
+    reject_unsafe_rel("destination", dest)?
+    if exists(dest)? && is_symlink(dest)? {
+        let resolved = resolve_path(dest)?
+        let skill = if exists(skill_dir)? { resolve_path(skill_dir)? } else { normalize_path(skill_dir) }
+        if resolved != skill && !is_within(project, resolved) {
+            fail Fail { code: 2, message: "destination symlink $dest escapes the project" }
+        }
+    }
+    // Walk parents that already exist and refuse a symlink hop outside the project.
+    let .Some(start) = parent_path(dest) else {
+        return
+    }
+    let cur = start
+    loop {
+        if exists(cur)? && is_symlink(cur)? {
+            let resolved = resolve_path(cur)?
+            if !is_within(project, resolved) {
+                fail Fail { code: 2, message: "destination path $cur escapes the project through a symlink" }
+            }
+        }
+        let .Some(parent) = parent_path(cur) else {
+            break
+        }
+        if parent == cur || parent == project {
+            break
+        }
+        if !is_within(project, parent) && parent != project {
+            break
+        }
+        cur = parent
+    }
+}
+
+pub fn ensure_parent(path: str) needs { std.sys.Fs } fails { Fail } {
+    if parent_path(path) is .Some(parent) {
+        make_dir_all(parent)?
+    }
+}
+
+pub fn copy_file_atomic(from: str, to: str) needs { std.sys.Fs } fails { Fail } {
+    ensure_parent(to)?
+    write_atomic_bytes(to, read_bytes(from)?)?
+}
+
+pub fn hashes_for(files: Vec<SourceFile>) -> Vec<FileHash> needs { std.sys.Fs } fails { Fail } {
+    let out: Vec<FileHash> = []
+    for file in files {
+        out.push(FileHash { path: file.rel.clone(), sha256: hash_file(file.abs)? })
+    }
+    out
+}
+
+pub fn license_source(compiler: Compiler) -> Option<str> needs { std.sys.Fs } fails { Fail } {
+    let path = join2(compiler.root, "LICENSE")
+    if exists(path)? && is_file(path)? {
+        return .Some(path)
+    }
+    .None
+}

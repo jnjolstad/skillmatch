@@ -1,0 +1,214 @@
+namespace skillmatch
+
+pub struct Compiler {
+    pub path: str,
+    pub version: str,
+    pub root: str,
+    pub skill_dir: str,
+    pub layout: str,
+}
+
+pub fn blood_home() -> Option<str> needs { std.sys.Env } {
+    if env_var("BLOOD_HOME") is .Some(v) && !v.is_empty() {
+        return .Some(v)
+    }
+    if std.os.windows() {
+        if env_var("LOCALAPPDATA") is .Some(local) && !local.is_empty() {
+            return .Some(join2(local, "Programs/Blood"))
+        }
+        return .None
+    }
+    if env_var("HOME") is .Some(home) && !home.is_empty() {
+        return .Some(join2(home, ".blood"))
+    }
+    .None
+}
+
+pub fn compiler_file_name() -> str {
+    if std.os.windows() {
+        "blood.exe"
+    } else {
+        "blood"
+    }
+}
+
+pub fn parse_version_output(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    let parts = trimmed.split(" ")
+    if parts.len() >= 2 && parts[0] == "blood" && is_version(parts[1]) {
+        return .Some(parts[1].clone())
+    }
+    if is_version(trimmed) {
+        return .Some(trimmed.clone())
+    }
+    .None
+}
+
+pub fn probe_compiler(path: str) -> str needs { std.sys.Process } fails { Fail } {
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "--version")
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail { code: 2, message: "cannot run compiler $path" },
+    }
+    if out.timed_out {
+        fail Fail { code: 2, message: "compiler $path timed out" }
+    }
+    if parse_version_output(out.stdout) is .Some(ver) {
+        return ver
+    }
+    if parse_version_output(out.stderr) is .Some(ver) {
+        return ver
+    }
+    fail Fail { code: 2, message: "compiler $path did not report a Blood version" }
+}
+
+pub fn toolchain_root_of(compiler_path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let resolved = if exists(compiler_path)? {
+        resolve_path(compiler_path)?
+    } else {
+        normalize_path(compiler_path)
+    }
+    let .Some(parent) = parent_path(resolved) else {
+        fail Fail { code: 2, message: "compiler path has no parent: $compiler_path" }
+    }
+    let leaf = file_name_of(parent)
+    if leaf == "bin" {
+        let .Some(root) = parent_path(parent) else {
+            return parent
+        }
+        return root
+    }
+    parent
+}
+
+pub fn locate_skill(root: str) -> (str, str) needs { std.sys.Fs } fails { Fail } {
+    let posix = join2(join2(root, "share"), "skill")
+    let windows = join2(join2(join2(root, "share"), "blood"), "skill")
+    if exists(join2(posix, "SKILL.md"))? {
+        return (posix, "posix")
+    }
+    if exists(join2(windows, "SKILL.md"))? {
+        return (windows, "windows")
+    }
+    fail Fail { code: 2, message: "installed skill not found under $root (looked in share/skill and share/blood/skill)" }
+}
+
+pub fn load_compiler(path: str) -> Compiler needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    if !exists(path)? {
+        fail Fail { code: 2, message: "compiler not found: $path" }
+    }
+    let version = probe_compiler(path)?
+    let root = toolchain_root_of(path)?
+    let (skill_dir, layout) = locate_skill(root)?
+    Compiler {
+        path: path.clone(),
+        version: version,
+        root: root,
+        skill_dir: skill_dir,
+        layout: layout,
+    }
+}
+
+priv fn candidate_for_version(home: str, version: str) -> Vec<str> {
+    let name = compiler_file_name()
+    let tagged = join2(join2(home, "toolchains"), "v$version")
+    let out: Vec<str> = []
+    out.push(join2(tagged, name))
+    out.push(join2(home, name))
+    out.push(join2(join2(home, "bin"), name))
+    if std.os.windows() {
+        out.push(join2(tagged, "blood.exe"))
+        out.push(join2(home, "blood.exe"))
+        out.push(join2(join2(home, "bin"), "blood.exe"))
+    }
+    out
+}
+
+pub fn find_installed(version: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    if blood_home() is .Some(home) {
+        let cands = candidate_for_version(home, version)
+        for cand in cands {
+            if exists(cand)? {
+                let got = probe_compiler(cand) ?? ""
+                if got == version {
+                    return .Some(cand.clone())
+                }
+            }
+        }
+        let default_link = join2(home, "default")
+        if exists(default_link)? {
+            let resolved = resolve_path(default_link)?
+            let cand = join2(resolved, compiler_file_name())
+            if exists(cand)? {
+                let got = probe_compiler(cand) ?? ""
+                if got == version {
+                    return .Some(cand)
+                }
+            }
+        }
+    }
+    if std.sys.which("blood", std.sys.WhichMode.BinaryOnly) is .Some(path) {
+        let got = probe_compiler(path) ?? ""
+        if got == version {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+pub fn active_compiler() -> str needs { std.sys.Fs, std.sys.Env } fails { Fail } {
+    if std.sys.which("blood", std.sys.WhichMode.BinaryOnly) is .Some(path) {
+        return path
+    }
+    if blood_home() is .Some(home) {
+        let default_bin = join2(join2(home, "default"), compiler_file_name())
+        if exists(default_bin)? {
+            return default_bin
+        }
+        let direct = join2(home, compiler_file_name())
+        if exists(direct)? {
+            return direct
+        }
+        let bin = join2(join2(home, "bin"), compiler_file_name())
+        if exists(bin)? {
+            return bin
+        }
+    }
+    fail Fail { code: 2, message: "no active Blood compiler found on PATH or in the install root" }
+}
+
+/// CLI override, then pin, then the active compiler. Reports version mismatches.
+pub fn select_compiler(override_path: Option<str>, override_version: Option<str>, pin: Option<Pin>) -> Compiler needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    if override_path is .Some(path) {
+        let compiler = load_compiler(path)?
+        if override_version is .Some(want) && compiler.version != want {
+            fail Fail { code: 2, message: "compiler $path reports ${compiler.version}, not --toolchain $want" }
+        }
+        if pin is .Some(p) && compiler.version != p.version {
+            fail Fail { code: 2, message: "compiler $path reports ${compiler.version}, but ${p.source} pins ${p.version}" }
+        }
+        return compiler
+    }
+    let want: Option<str> = if override_version is .Some(v) {
+        .Some(v.clone())
+    } else if pin is .Some(p) {
+        .Some(p.version.clone())
+    } else {
+        .None
+    }
+    if want is .Some(ver) {
+        if !is_version(ver) {
+            fail fail_usage("toolchain version must be X.Y.Z")
+        }
+        let .Some(path) = find_installed(ver)? else {
+            fail Fail { code: 2, message: "pinned compiler $ver is not installed" }
+        }
+        let compiler = load_compiler(path)?
+        if compiler.version != ver {
+            fail Fail { code: 2, message: "installed compiler reports ${compiler.version}, expected $ver" }
+        }
+        return compiler
+    }
+    let path = active_compiler()?
+    load_compiler(path)?
+}

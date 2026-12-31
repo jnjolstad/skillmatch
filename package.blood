@@ -1,0 +1,8 @@
+Package {
+    name: "skillmatch"
+    version: "0.1.0"
+    entry: "skillmatch.main"
+    toolchain: "0.0.29"
+    caps: [.Fs, .Env, .Process, .Stdio]
+    test_caps: [.Fs, .Env, .Process, .Stdio]
+}

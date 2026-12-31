@@ -1,0 +1,135 @@
+namespace skillmatch
+
+pub struct Pin {
+    pub version: str,
+    pub source: str,
+}
+
+/// Extract `toolchain: "X.Y.Z"` from a Blood manifest. Ignores comments.
+pub fn parse_toolchain_pin(text: str) -> Option<str> {
+    let lines = text.lines()
+    for line in lines {
+        let trimmed = strip_comment(line).trim()
+        if trimmed.starts_with("toolchain:") {
+            let rest = trimmed["toolchain:".len()..trimmed.len()].trim()
+            if rest.starts_with("\"") {
+                let .Some(end) = find_closing_quote(rest) else {
+                    return .None
+                }
+                let ver = rest[1..end].clone()
+                if is_version(ver) {
+                    return .Some(ver)
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn strip_comment(line: str) -> str {
+    match try line.find("//") {
+        .Ok(at) => line[0..at].clone(),
+        .Err(_) => line.clone(),
+    }
+}
+
+priv fn find_closing_quote(rest: str) -> Option<u64> {
+    if rest.len() < 2 {
+        return .None
+    }
+    for i in 1..rest.len() {
+        if rest.byte(i) == '"' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn is_version(ver: str) -> bool {
+    let parts = ver.split(".")
+    if parts.len() != 3 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() {
+            return false
+        }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '9' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Nearest workspace.blood pin, otherwise a standalone root package.blood pin.
+pub fn find_pin(project: str) -> Option<Pin> needs { std.sys.Fs } fails { Fail } {
+    let start = normalize_path(project)
+    let dir = start.clone()
+    let package_root: Option<str> = .None
+    loop {
+        let ws = join2(dir, "workspace.blood")
+        if exists(ws)? {
+            let text = read_text(ws)?
+            if parse_toolchain_pin(text) is .Some(ver) {
+                return .Some(Pin { version: ver, source: ws })
+            }
+            return .None
+        }
+        let pkg = join2(dir, "package.blood")
+        if exists(pkg)? && package_root.is_none() {
+            package_root = .Some(dir.clone())
+        }
+        let .Some(parent) = parent_path(dir) else {
+            break
+        }
+        if parent == dir {
+            break
+        }
+        dir = parent
+    }
+    if package_root is .Some(root) {
+        let pkg = join2(root, "package.blood")
+        let text = read_text(pkg)?
+        if parse_toolchain_pin(text) is .Some(ver) {
+            return .Some(Pin { version: ver, source: pkg })
+        }
+    }
+    .None
+}
+
+pub fn find_project_root(start: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let dir = normalize_path(start)
+    loop {
+        if exists(join2(dir, "workspace.blood"))? {
+            return dir.clone()
+        }
+        if exists(join2(dir, "package.blood"))? {
+            // Keep walking: a workspace above a member wins.
+            let member = dir.clone()
+            let walk = dir.clone()
+            loop {
+                let .Some(parent) = parent_path(walk) else {
+                    return member
+                }
+                if parent == walk {
+                    return member
+                }
+                walk = parent
+                if exists(join2(walk, "workspace.blood"))? {
+                    return walk.clone()
+                }
+            }
+        }
+        let .Some(parent) = parent_path(dir) else {
+            return start.clone()
+        }
+        if parent == dir {
+            return start.clone()
+        }
+        dir = parent
+    }
+}
